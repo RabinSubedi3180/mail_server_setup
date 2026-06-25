@@ -1,0 +1,167 @@
+- name: Setup Mail Server 
+  hosts: mailservers
+  become: yes
+  vars_files:
+    - vars.yml
+  vars: 
+    domain_name: "practice.local"
+    mail_user: "vmail"
+    mail_password: "{{ mail_password }}"
+    reverse_net: "206.168.192" 
+    trusted_mail_network: "192.168.206.0/24"
+  
+  tasks:
+
+
+    - name: Install Postfix and standard mail utilities
+      dnf:
+        name: 
+          - postfix
+          - mailx
+        state: present
+
+    - name: Configure Postfix main.cf routing rules
+      blockinfile:
+        path: /etc/postfix/main.cf
+        block: |
+          myhostname = mail.{{ domain_name }}
+          mydomain = {{ domain_name }}
+          myorigin = $mydomain
+          inet_interfaces = all
+          inet_protocols = all
+          mydestination = $myhostname, localhost.$mydomain, localhost, $mydomain
+          my_networks = 127.0.0.0/8, {{ trusted_mail_network }}
+          home_mailbox = Maildir/
+
+    - name: Define forward BIND zone file path variables
+      set_fact: 
+          forward_zone_file_path: "/var/named/{{ domain_name }}.forward"
+
+
+    - name: Read forward zone file to check the serial number
+      slurp:
+        src: "{{ forward_zone_file_path }}"
+      register: forward_zone_file
+      ignore_errors: yes
+
+    - name: Update Zone Serial Number
+      replace:
+        path: "{{ forward_zone_file_path }}"
+        regexp: '(\d{10})\s*;\s*Serial'
+        replace: "{{ ansible_date_time.date | replace('-','') }}01;Serial"
+      when: forward_zone_file.failed is not defined
+
+
+    - name: Insert MX record into BIND zone file
+      lineinfile:
+        path: "{{ forward_zone_file_path }}"
+        line: "@    IN  MX  10  mail.{{ domain_name }}."
+        insertafter: EOF
+        state: present
+
+
+    - name: Insert Mail A record into BIND zone file
+      lineinfile:
+        path: "{{ forward_zone_file_path }}"
+        line: "mail   IN    A   {{ ansible_default_ipv4.address }}"
+        insertafter: EOF
+        state: present
+      notify: Validate zone file config
+
+  
+    - name: Define reverse BIND zone file path variables
+      set_fact: 
+          reverse_zone_file_path: "/var/named/{{ domain_name }}.reverse"
+
+
+    - name: Read current zone file to check the serial number
+      slurp:
+        src: "{{ reverse_zone_file_path }}"
+      register: reverse_zone_file
+      ignore_errors: yes
+
+    - name: Update Zone Serial Number
+      replace:
+        path: "{{ reverse_zone_file_path }}"
+        regexp: '(\d{10})\s*;\s*Serial'
+        replace: "{{ ansible_date_time.date | replace('-','') }}01;Serial"
+      when: reverse_zone_file.failed is not defined
+
+
+    - name: Insert PTR  record into reverse zone file
+      lineinfile:
+        path: "{{ reverse_zone_file_path }}"
+        line: "{{ ansible_default_ipv4.address }}    IN  PTR  mail.{{ domain_name }}."
+        insertafter: EOF
+        state: present
+      notify: Validate zone file config
+
+
+    - name: Install Dovecot deamon
+      dnf:
+        name: dovecot
+        state: present
+
+    - name: Enable plain text authentication for local networks
+      lineinfile:
+        path: /etc/dovecot/conf.d/10-auth.conf
+        regexp: '^#disable_plaintext_auth ='
+        line: 'disable_plaintext_auth = no'
+
+    - name: Configure Dovecot to use Maildir format
+      lineinfile:
+        path: /etc/dovecot/conf.d/10-mail.conf
+        regexp: '^#?mail_location ='
+        line: 'mail_location = maildir:~/Maildir '
+
+
+    - name: Create a dedicated system mail user account
+      user:
+        name: "{{ mail_user }}"
+        password: "{{ mail_password | password_hash('sha512') }}"
+        shell: /bin/bash
+        create_home: yes
+
+
+    - name: Open firewall ports for mail traffic
+      firewalld:
+        service: "{{ item }}"
+        permanent: yes
+        state: enabled
+        immediate: yes
+      loop:
+        - smtp
+        - imap
+
+    - name: Starting Services
+      systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: yes
+      loop:
+        - dovecot
+        - postfix
+
+
+
+  handlers:
+    - name: Validate zone file config
+      shell: |
+       named-checkzone {{ domain_name }} {{ forward_zone_file_path }} && \
+       named-checkzone {{ reverse_net }}.in-addr.arpa {{ reverse_zone_file_path }}
+
+    - name: Restart BIND service to apply changes
+      systemd:
+        name: named
+        state: restarted
+      
+
+
+
+
+
+
+
+
+
+
